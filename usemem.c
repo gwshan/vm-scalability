@@ -98,6 +98,7 @@ int opt_read_again = 0;
 int opt_punch_holes = 0;
 int opt_init_time = 0;
 int opt_touch_alloc = 0;
+int opt_timed_write_protect = 0;
 int nr_task;
 int nr_thread;
 int nr_cpu;
@@ -159,6 +160,7 @@ void usage(int ok)
 	"    --punch-holes       free every other page after allocation\n"
 	"    --init-time         account/show initialization time separately from run time\n"
 	"    --touch-alloc       write memory to allocate the pages from Linux kernel after allocate it\n"
+	"    --timed-wp SEC      write protect memory every SEC seconds\n"
 	"    -h|--help           show this message\n"
 	,		ourname);
 
@@ -200,6 +202,7 @@ static const struct option opts[] = {
 	{ "punch-holes"	, 0, NULL,   0 },
 	{ "init-time"	, 0, NULL,   0 },
 	{ "touch-alloc"	, 0, NULL,   0 },
+	{ "timed-wp"	, 1, NULL,   0 },
 	{ "help"	, 0, NULL, 'h' },
 	{ NULL		, 0, NULL, 0 }
 };
@@ -391,15 +394,54 @@ void free_memory(void *ptrs[], unsigned int nptr,
 	}
 }
 
-int runtime_exceeded(void)
+void do_timed_write_protect(struct timeval *now)
 {
+	static struct timeval prev;
+	static pthread_mutex_t system_mutex = PTHREAD_MUTEX_INITIALIZER;
+	static int pid;
+	int fork_exec = 0;
+
+	if (now->tv_sec - prev.tv_sec >= opt_timed_write_protect) {
+		pthread_mutex_lock(&system_mutex);
+		if (now->tv_sec - prev.tv_sec >= opt_timed_write_protect) {
+			fork_exec = !!prev.tv_sec;
+			prev = *now;
+		}
+		pthread_mutex_unlock(&system_mutex);
+		/*
+		 * Write protect pages in the parent process to test
+		 * wp/reuse path.
+		 */
+		if (fork_exec) {
+			/* Try harvest the previous child process */
+			if (pid > 0)
+				waitpid(pid, NULL, WNOHANG);
+			pid = fork();
+			if (!pid)
+				execl("/bin/true", "/bin/true", NULL);
+		}
+	}
+}
+
+int runtime_exceeded(struct timeval *now)
+{
+	return (now->tv_sec - start_time.tv_sec > runtime_secs);
+}
+
+int do_timed_action(void)
+{
+	int check_runtime = runtime_secs && start_time.tv_sec;
 	struct timeval now;
 
-	if (!runtime_secs || start_time.tv_sec == 0)
+	if (!check_runtime && !opt_timed_write_protect)
 		return 0;
-
 	gettimeofday(&now, NULL);
-	return (now.tv_sec - start_time.tv_sec > runtime_secs);
+	if (opt_timed_write_protect)
+		do_timed_write_protect(&now);
+	if (check_runtime)
+		return runtime_exceeded(&now);
+
+	return 0;
 }
 
 /* Function to allocate sys V IPC shared object of size "bytes" */
@@ -512,7 +554,7 @@ static unsigned long do_rw_once(unsigned long *p, unsigned long bytes,
 			prev_addr = addr;
 		}
 
-		if (!(i & 0xffff) && runtime_exceeded()) {
+		if (!(i & 0xffff) && do_timed_action()) {
 			if (rep)
 				*rep = opt_repeat;
 			break;
@@ -721,7 +763,7 @@ long do_units(void)
 		nptr++;
 		last_unit = size;
 		bytes -= size;
-		if (runtime_exceeded())
+		if (do_timed_action())
 			break;
 	} while (bytes);
 
@@ -965,6 +1007,8 @@ int main(int argc, char *argv[])
 				opt_init_time = 1;
 			} else if (strcmp(opts[opt_index].name, "touch-alloc") == 0) {
 				opt_touch_alloc = 1;
+			} else if (strcmp(opts[opt_index].name, "timed-wp") == 0) {
+				opt_timed_write_protect = strtol(optarg, NULL, 10);
 			} else
 				usage(1);
 			break;
