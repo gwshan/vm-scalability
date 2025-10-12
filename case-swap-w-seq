@@ -22,4 +22,10 @@ else
 	rand_seq_option=""
 fi
 
-$USEMEM $multi_task_option $nr_task $rand_seq_option $((unit_size / nr_task))
+if [ "${testcase#*-r-}" != "$testcase" ]; then
+	rw_option="--open-rw --touch-alloc --readonly"
+else
+	rw_option=""
+fi
+
+$USEMEM $multi_task_option $nr_task $rand_seq_option $rw_option $((unit_size / nr_task))
